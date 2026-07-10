@@ -1,0 +1,15 @@
+[Unit]
+Description=ragflow-worker-autoscaler (leak-recycle, self-heal, autoscale)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ragflow-worker-autoscaler --config /etc/ragflow-worker-autoscaler/ragflow.yaml
+Restart=on-failure
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

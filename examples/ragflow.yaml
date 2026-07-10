@@ -1,0 +1,88 @@
+# Example config: the exact settings used by the live production
+# deployment this project was extracted from — a RAGFlow instance running
+# in Docker container `docker-ragflow-cpu-1` inside LXC CT 211.
+#
+# ragflow-worker-autoscaler itself runs AS a systemd service INSIDE that
+# same container (not on the Proxmox host), which is why `memory_stat_path`
+# below reads the container's own cgroup v2 root rather than a
+# host-relative path — see the README "Anon vs. cache-inclusive memory"
+# section for why.
+#
+# Usage:
+#   ragflow-worker-autoscaler --config examples/ragflow.yaml
+
+# The docker container whose worker pool this instance manages.
+container: docker-ragflow-cpu-1
+
+# Regex (must have a named group `full_id`) matching the exact `ps` cmd
+# line of one worker process. RAGFlow's entrypoint.sh launches workers as:
+#   python3 rag/svr/task_executor.py -i <HOST_ID>_<CONSUMER_ID> -t common
+# `full_id` (e.g. "906dce782773_1") is split on the LAST underscore into
+# host_id ("906dce782773", the container's short hostname) and
+# consumer_id ("1") — never hardcode HOST_ID, it's always derived live
+# from whichever workers are currently running.
+worker_pattern: '^python3 rag/svr/task_executor\.py -i (?P<full_id>\S+) -t common$'
+
+# Format-string template for the exact command used to (re)launch one
+# worker. Must match RAGFlow's own entrypoint.sh task_exe() invocation
+# byte-for-byte so a respawned worker is indistinguishable from one the
+# container started itself (same jemalloc preload, same log-file
+# convention). {host_id}/{consumer_id} are always available;
+# {jemalloc_libdir} is populated from `libdir_lookup_command` below.
+spawn_command_template: >-
+  LD_PRELOAD="{jemalloc_libdir}/libjemalloc.so" python3 rag/svr/task_executor.py
+  -i {host_id}_{consumer_id} -t common
+  >> /ragflow/logs/task_executor_common_{host_id}_{consumer_id}.log 2>&1
+
+# Command run inside the container (via `docker exec`) to resolve the
+# jemalloc library directory used by {jemalloc_libdir} above. Omit this
+# key entirely for deployments whose spawn_command_template doesn't need
+# a runtime-resolved value.
+libdir_lookup_command: ["pkg-config", "--variable=libdir", "jemalloc"]
+
+# Working directory passed to `docker exec -w` when spawning a worker —
+# RAGFlow's own workers run from /ragflow.
+spawn_workdir: /ragflow
+
+# cgroup v2 memory.stat path this autoscaler reads for both the
+# leak-recycle backstop and the autoscaler's headroom calculation. This is
+# the path AS SEEN FROM INSIDE the target container (since the process
+# runs there), not a host-side /sys/fs/cgroup/lxc/<CTID>/... path.
+memory_stat_path: /sys/fs/cgroup/memory.stat
+
+# ── leak-recycle thresholds ──────────────────────────────────────
+# Each worker leaks memory over hours (observed ~1.7 GB/hr in production).
+max_worker_rss_mb: 4096          # per-worker RSS recycle threshold
+anon_ceiling_mb: 26624           # container-wide anon ceiling (26 GiB of a
+                                  # 32 GiB container, ~6 GiB real headroom) —
+                                  # used by both the leak-recycle backstop
+                                  # and the autoscaler
+cooldown_seconds: 300            # min seconds between recycles of the same
+                                  # consumer id
+min_alive: 2                     # floor: recycle/self-heal/autoscale never
+                                  # drop the live count below this
+sigterm_wait_seconds: 15         # grace period before escalating to SIGKILL
+sigkill_wait_seconds: 10         # extended post-SIGKILL wait (a D-state
+                                  # worker can take several seconds to reap)
+respawn_wait_seconds: 3          # settle time after respawn before
+                                  # confirming it landed
+
+# ── autoscaling ──────────────────────────────────────────────────
+target_workers: 6                # seed value for the dynamic target on
+                                  # process start (adjusts at runtime)
+max_workers: 7                   # hard ceiling (cpu_count - 1 on CT 211's
+                                  # 8 cores, leaving one core free for
+                                  # docker/tika/sync processes)
+self_heal_max_per_cycle: 2       # cap self-heal respawns per cycle
+scale_up_headroom_mb: 4096       # scale up by 1 when anon headroom is at
+                                  # least this generous
+scale_down_margin_mb: 2048       # scale down by 1 when anon headroom
+                                  # shrinks to this margin or less
+direction_change_cooldown_seconds: 600  # block a scale-direction reversal
+                                  # within this window, to prevent
+                                  # oscillation
+
+# ── loop ─────────────────────────────────────────────────────────
+tick_interval_seconds: 60
+
+log_file: /var/log/ragflow-worker-autoscaler.log
