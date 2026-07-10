@@ -308,6 +308,33 @@ def test_select_self_heal_targets_returns_lowest_ids_first():
     assert missing == ["0", "1"]
 
 
+def test_select_self_heal_targets_does_not_undo_scale_down_that_killed_low_id():
+    # Live production regression (CT 211, 2026-07-10): autoscale scale-down
+    # killed the single LARGEST-RSS worker, which happened to be
+    # low-numbered consumer "3" out of a target of 6. Surviving ids
+    # {0,1,2,4,5,6} are 6 workers (headcount already == target=6) but do
+    # NOT form the contiguous canonical range 0..5 — "3" is absent from
+    # that range. The bug: self-heal saw id "3" as "missing" and
+    # respawned it, silently undoing the deliberate scale-down and
+    # pushing the pool back to 7. Headcount-already-met must short-circuit
+    # to [] regardless of which specific ids are present.
+    missing = core.select_self_heal_targets(
+        {"0", "1", "2", "4", "5", "6"}, target_workers=6, max_per_cycle=2,
+    )
+    assert missing == []
+
+
+def test_select_self_heal_targets_genuine_shortage_still_fills_lowest_missing():
+    # Sanity companion to the regression test above: when headcount is
+    # genuinely BELOW target (not just missing a canonical id while
+    # already at/over headcount), self-heal must still behave exactly as
+    # before — fill the lowest missing id(s), capped at max_per_cycle.
+    missing = core.select_self_heal_targets(
+        {"0", "2", "3", "4", "5"}, target_workers=6, max_per_cycle=2,
+    )
+    assert missing == ["1"]
+
+
 # ── wait_until_dead ───────────────────────────────────────────────
 
 def test_wait_until_dead_returns_true_as_soon_as_dead():

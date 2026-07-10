@@ -300,3 +300,106 @@ def test_autoscale_grows_then_shrinks_with_no_dead_zone_oscillation(
     trimmed = real_worker_pids(cfg, host_id)
     assert len(trimmed) == 2  # shrunk to match the new target
     assert "3" not in trimmed  # no thundering-herd respawn back to old target
+
+
+# ── Scenario 4: self-heal must not undo a scale-down that killed a LOW id ──
+#
+# Confirmed production regression (CT 211, 2026-07-10): autoscale scale-down
+# kills the single LARGEST-RSS worker, which can be ANY consumer id — not
+# necessarily the highest-numbered one. When it kills a low id (e.g. "0"
+# out of a target of 3), the survivors are already the correct new
+# headcount but no longer form the contiguous canonical range 0..target-1
+# — the low id "looks missing" from that range even though nothing needs
+# healing. Self-heal then respawns it, silently undoing the shrink.
+#
+# `test_autoscale_grows_then_shrinks_with_no_dead_zone_oscillation` above
+# does NOT reliably cover this: with no --leak-mb, all fakeworkers have
+# near-identical baseline RSS, so which one `max(workers, key=rss)` picks
+# as scale-down's victim is essentially interpreter-startup RSS jitter
+# (empirically confirmed: it killed consumer "1", not "0" or "2", leaving
+# survivors {0,2} — a canonical gap that test never checks for). It also
+# never runs a follow-on self-heal-eligible cycle after the shrink, so
+# even when a gap happens to occur it goes unverified. This test forces a
+# deterministic low-id victim via --leak-mb and drives real subsequent
+# cycles to prove the bug can't resurface.
+
+SCENARIO4_START_TIME = 2_000_000.0
+SCENARIO4_SCALE_UP_ANON_MB = 500     # headroom=500 >= up(400)
+SCENARIO4_SCALE_DOWN_ANON_MB = 920   # headroom=80 <= margin(100)
+WORKER_COUNT_POLL_MAX_ATTEMPTS = 10
+WORKER_COUNT_POLL_INTERVAL_SECONDS = 0.5
+SELF_HEAL_REGRESSION_CYCLE_COUNT = 3
+
+
+def _wait_for_worker_count(cfg, host_id, expected_count):
+    """Bounded poll until real_worker_pids reaches expected_count (or the
+    poll budget is exhausted, in which case the caller's own assertion
+    reports the mismatch)."""
+    for _ in range(WORKER_COUNT_POLL_MAX_ATTEMPTS):
+        if len(real_worker_pids(cfg, host_id)) == expected_count:
+            break
+        time.sleep(WORKER_COUNT_POLL_INTERVAL_SECONDS)
+    return real_worker_pids(cfg, host_id)
+
+
+def _grow_to_three_and_fill(cfg, cooldowns, autoscale_state, args, host_id):
+    """Setup: 0,1 already alive -> grow target 2->3 -> self-heal fills '2'."""
+    write_fake_anon_mb(Path(cfg.memory_stat_path), anon_mb=SCENARIO4_SCALE_UP_ANON_MB)
+    workers = backend.list_workers(cfg)
+    anon_mb = backend.container_anon_mb(cfg)
+    watchdog.handle_autoscale(anon_mb, workers, autoscale_state, cfg, args, backend,
+                               now=SCENARIO4_START_TIME)
+    assert autoscale_state["target"] == 3
+    watchdog.run_cycle(cooldowns, autoscale_state, cfg, args, backend)
+    assert set(real_worker_pids(cfg, host_id)) == {"0", "1", "2"}
+
+
+def _make_low_id_the_heaviest(cfg, host_id):
+    """Replace consumer '0' with a leaking clone, well above baseline RSS,
+    so scale-down's max(rss) pick is deterministically the LOW id."""
+    victim_before = real_worker_pids(cfg, host_id)["0"]
+    subprocess.run(["docker", "exec", cfg.container, "kill", "-9", str(victim_before)],
+                    check=True, capture_output=True)
+    _wait_for_worker_count(cfg, host_id, 1)  # only "1" left once "0" is reaped
+    spawn_leaking_worker(cfg, host_id, "0", leak_mb=LEAK_MB)
+
+
+def _scale_down_and_confirm_low_id_shrunk(cfg, autoscale_state, args, host_id):
+    """Trigger scale-down (near ceiling, past cooldown) — the leaking
+    low-id worker is unambiguously the largest, so it's the one killed."""
+    stat_path = Path(cfg.memory_stat_path)
+    write_fake_anon_mb(stat_path, anon_mb=SCENARIO4_SCALE_DOWN_ANON_MB)
+    workers = backend.list_workers(cfg)
+    anon_mb = backend.container_anon_mb(cfg)
+    later = SCENARIO4_START_TIME + DIRECTION_CHANGE_COOLDOWN_SECONDS + 10
+    watchdog.handle_autoscale(anon_mb, workers, autoscale_state, cfg, args, backend, now=later)
+    assert autoscale_state["target"] == 2
+    assert autoscale_state["last_direction"] == "down"
+    assert set(_wait_for_worker_count(cfg, host_id, 2)) == {"1", "2"}
+
+
+def test_self_heal_does_not_undo_scale_down_that_killed_low_id(cfg, cooldowns, autoscale_state, args):
+    host_id = "lowidscale"
+    backend.respawn_worker(cfg, host_id, "0", dry_run=False)
+    backend.respawn_worker(cfg, host_id, "1", dry_run=False)
+    assert autoscale_state["target"] == 2
+
+    _grow_to_three_and_fill(cfg, cooldowns, autoscale_state, args, host_id)
+    _make_low_id_the_heaviest(cfg, host_id)
+    _scale_down_and_confirm_low_id_shrunk(cfg, autoscale_state, args, host_id)
+
+    # THE REGRESSION CHECK: drive real subsequent self-heal-eligible
+    # cycles (dead-zone anon -> autoscale itself makes no further change)
+    # and confirm "0" is never resurrected. Against pre-fix core.py,
+    # self_heal() sees live_ids={"1","2"}, target=2, and computes
+    # canonical-range missing=["0"] even though headcount already equals
+    # target — it would respawn "0", reproducing the production incident.
+    write_fake_anon_mb(Path(cfg.memory_stat_path), anon_mb=DEAD_ZONE_ANON_MB)
+    for _ in range(SELF_HEAL_REGRESSION_CYCLE_COUNT):
+        watchdog.run_cycle(cooldowns, autoscale_state, cfg, args, backend)
+        time.sleep(WORKER_COUNT_POLL_INTERVAL_SECONDS)
+
+    final = real_worker_pids(cfg, host_id)
+    assert set(final) == {"1", "2"}  # still exactly the shrunk pool
+    assert "0" not in final  # never resurrected by self-heal
+    assert autoscale_state["target"] == 2  # never crept back up

@@ -181,7 +181,25 @@ def select_self_heal_targets(live_consumer_ids, target_workers, max_per_cycle):
     already present in live_consumer_ids (no double-spawn), and never
     returns more than max_per_cycle ids in one call (no thundering-herd
     respawn burst). Ids are returned lowest first so the same consumer id
-    is filled deterministically cycle over cycle."""
+    is filled deterministically cycle over cycle.
+
+    Headcount-first guard (critical, do not remove): if the live count
+    already meets or exceeds target_workers, return [] immediately,
+    REGARDLESS of which specific consumer ids are present. Without this,
+    self-heal silently undoes a deliberate autoscale scale-down.
+    Scale-down kills the single largest-RSS worker, which can be ANY
+    consumer id — not necessarily the highest one. If it kills a low id
+    (e.g. '3' out of a target of 6), the survivors (e.g. {0,1,2,4,5,6})
+    are already the correct headcount but no longer form the contiguous
+    canonical range 0..target-1 — id '3' looks "missing" from that range
+    even though nothing actually needs healing. Confirmed live in a
+    production deployment: self-heal respawned the just-killed-on-purpose
+    id, pushing the pool back above its new (lower) target one cycle
+    later. Only when genuinely short by headcount should this function
+    proceed to fill missing canonical ids, lowest-first, capped as
+    before."""
+    if len(live_consumer_ids) >= target_workers:
+        return []
     missing = [str(i) for i in range(target_workers) if str(i) not in live_consumer_ids]
     return missing[:max_per_cycle]
 
