@@ -403,3 +403,49 @@ def test_self_heal_does_not_undo_scale_down_that_killed_low_id(cfg, cooldowns, a
     assert set(final) == {"1", "2"}  # still exactly the shrunk pool
     assert "0" not in final  # never resurrected by self-heal
     assert autoscale_state["target"] == 2  # never crept back up
+
+
+# ── Scenario 5: self-heal must cap respawns by the ACTUAL deficit, ──
+# not just max_per_cycle, when the live set is non-contiguous ───────
+#
+# Distinct from Scenario 4 above (which proves self-heal must NOT act at
+# all once headcount already meets target). This scenario proves that
+# when self-heal genuinely IS short by headcount, it must not respawn
+# MORE workers than the actual shortage just because the live ids happen
+# to leave more "canonical gaps" than the deficit. Confirmed production
+# regression (CT 211, 2026-07-10, 20:38-20:41): after repeated
+# kill/respawn cycles the live set was {"0","4","5","6"} against
+# target_workers=5 (headcount=4, genuine deficit=1), but ids "1" and "2"
+# both looked "missing" from the canonical range 0..4. With
+# self_heal_max_per_cycle=2, pre-fix self_heal() respawned BOTH,
+# overshooting to 6 real live workers when only 1 was actually missing.
+
+SCENARIO5_TARGET_WORKERS = 5
+SCENARIO5_MAX_PER_CYCLE = 2
+
+
+def test_self_heal_caps_by_actual_deficit_not_just_max_per_cycle(cfg, args):
+    import dataclasses
+
+    scenario_cfg = dataclasses.replace(
+        cfg, target_workers=SCENARIO5_TARGET_WORKERS,
+        self_heal_max_per_cycle=SCENARIO5_MAX_PER_CYCLE,
+    )
+    host_id = "deficitcap"
+    # Real docker-exec spawns of a genuinely non-contiguous live set: "5"
+    # and "6" are consumer ids outside the canonical 0..4 range for
+    # target_workers=5 (leftovers from a since-shrunk higher target),
+    # exactly as would occur after several real kill/respawn cycles.
+    for consumer_id in ("0", "4", "5", "6"):
+        assert backend.respawn_worker(scenario_cfg, host_id, consumer_id, dry_run=False) is True
+    before = real_worker_pids(scenario_cfg, host_id)
+    assert set(before) == {"0", "4", "5", "6"}  # 4 alive, genuine deficit = 1
+
+    missing = watchdog.self_heal(
+        host_id, SCENARIO5_TARGET_WORKERS, scenario_cfg, args, backend,
+    )
+
+    assert missing == ["1"]  # exactly the deficit, not both canonical gaps
+
+    after = _wait_for_worker_count(scenario_cfg, host_id, 5)
+    assert set(after) == {"0", "1", "4", "5", "6"}  # 5 total, no overshoot to 6

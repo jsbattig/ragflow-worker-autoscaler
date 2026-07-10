@@ -335,6 +335,36 @@ def test_select_self_heal_targets_genuine_shortage_still_fills_lowest_missing():
     assert missing == ["1"]
 
 
+def test_select_self_heal_targets_caps_by_actual_deficit_not_just_max_per_cycle():
+    # Live production regression (CT 211, 2026-07-10, 20:38-20:41): after
+    # repeated kill/respawn cycles the live set can be non-contiguous
+    # while genuinely short by headcount. Here 4 are alive out of a
+    # target of 5 (deficit=1), but the live ids {0,4,5,6} leave TWO
+    # canonical-range gaps ("1" and "2") within 0..4. The old code capped
+    # only by max_per_cycle (2), so it respawned BOTH ids, overshooting
+    # to 6 total workers when only 1 was actually missing. The fix must
+    # cap by min(deficit, max_per_cycle) == min(1, 2) == 1, returning
+    # only the lowest missing id.
+    missing = core.select_self_heal_targets(
+        {"0", "4", "5", "6"}, target_workers=5, max_per_cycle=2,
+    )
+    assert missing == ["1"]
+
+
+def test_select_self_heal_targets_deficit_cap_does_not_break_thundering_herd_guard():
+    # When the deficit is >= max_per_cycle, the deficit cap must not
+    # change existing thundering-herd-guard behavior: still exactly
+    # max_per_cycle ids, lowest-first. Nothing alive, target=5, cap=2 ->
+    # deficit=5, min(5, 2)=2, so still capped at 2 (unchanged from
+    # test_select_self_heal_targets_respects_per_cycle_cap above, but
+    # explicitly with a non-empty live set to also prove lowest-first
+    # selection survives the deficit-cap change).
+    missing = core.select_self_heal_targets(
+        {"3"}, target_workers=5, max_per_cycle=2,
+    )
+    assert missing == ["0", "1"]
+
+
 # ── wait_until_dead ───────────────────────────────────────────────
 
 def test_wait_until_dead_returns_true_as_soon_as_dead():

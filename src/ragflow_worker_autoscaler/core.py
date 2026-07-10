@@ -197,11 +197,23 @@ def select_self_heal_targets(live_consumer_ids, target_workers, max_per_cycle):
     id, pushing the pool back above its new (lower) target one cycle
     later. Only when genuinely short by headcount should this function
     proceed to fill missing canonical ids, lowest-first, capped as
-    before."""
+    before.
+
+    Deficit guard (critical, do not remove): even when genuinely short,
+    cap the number of respawned ids to the ACTUAL deficit
+    (target_workers - len(live_consumer_ids)), not just max_per_cycle.
+    Otherwise, if the live set has more "canonical gaps" than the actual
+    deficit (non-contiguous live ids after repeated kill/respawn
+    cycles), more workers get respawned than are actually missing,
+    overshooting target_workers. Confirmed live in a production
+    deployment: 5/6 workers alive (deficit=1) but the live ids left 2
+    canonical gaps within max_per_cycle=2, so self-heal respawned both
+    instead of just 1, overshooting to 7 workers when target was 6."""
     if len(live_consumer_ids) >= target_workers:
         return []
+    deficit = target_workers - len(live_consumer_ids)
     missing = [str(i) for i in range(target_workers) if str(i) not in live_consumer_ids]
-    return missing[:max_per_cycle]
+    return missing[:min(deficit, max_per_cycle)]
 
 
 def compute_next_target(current_target, anon_mb, now, last_direction,
