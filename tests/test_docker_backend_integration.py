@@ -8,67 +8,31 @@ container_anon_mb against it for real.
 
 Skipped automatically (module-level) if the `docker` CLI or daemon isn't
 available in the current environment — CI machines without a docker socket
-still get the rest of the (mocked-free, pure) test suite."""
-import shutil
-import subprocess
-import time
+still get the rest of the (mocked-free, pure) test suite.
 
+The shared "spin up a real alpine container with python3/bash/procps"
+boilerplate lives in tests/conftest.py (`running_alpine_container` fixture)
+so it isn't duplicated between this file and test_e2e_autoscaler.py."""
 import pytest
 
 import ragflow_worker_autoscaler.config as config
 import ragflow_worker_autoscaler.docker_backend as backend
+from tests.conftest import docker_available
 
-CONTAINER_NAME = "ragflow-worker-autoscaler-test-container"
 WORKER_PATTERN = r'^python3 -c import time; time\.sleep\(9999\) --id (?P<full_id>\S+)$'
 SPAWN_TEMPLATE = 'python3 -c "import time; time.sleep(9999)" --id {host_id}_{consumer_id}'
 
 
-def _docker_available():
-    if shutil.which("docker") is None:
-        return False
-    try:
-        r = subprocess.run(["docker", "info"], capture_output=True, timeout=10)
-        return r.returncode == 0
-    except Exception:
-        return False
-
-
 pytestmark = pytest.mark.skipif(
-    not _docker_available(),
+    not docker_available(),
     reason="docker CLI/daemon not available in this environment",
 )
 
 
-@pytest.fixture(scope="module")
-def running_container():
-    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
-    subprocess.run([
-        "docker", "run", "-d", "--name", CONTAINER_NAME, "alpine:latest",
-        "sh", "-c",
-        "apk add --no-cache procps bash python3 >/dev/null 2>&1 && sleep infinity",
-    ], check=True, capture_output=True)
-
-    # Bounded poll (max 30s) for the package install to finish rather than
-    # a blind sleep — anti-unbounded-loop: capped iteration count.
-    for _ in range(30):
-        r = subprocess.run(
-            ["docker", "exec", CONTAINER_NAME, "which", "python3", "bash", "ps"],
-            capture_output=True, text=True,
-        )
-        if r.returncode == 0:
-            break
-        time.sleep(1)
-    else:
-        pytest.fail("test container never finished installing procps/bash/python3")
-
-    yield CONTAINER_NAME
-    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
-
-
 @pytest.fixture
-def cfg(running_container):
+def cfg(running_alpine_container):
     return config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=WORKER_PATTERN,
         spawn_command_template=SPAWN_TEMPLATE,
         spawn_workdir="/",
@@ -160,9 +124,9 @@ def test_kill_worker_dry_run_kills_nothing(cfg):
 
 # ── lookup_libdir ────────────────────────────────────────────────
 
-def test_lookup_libdir_runs_real_command_in_container(running_container):
+def test_lookup_libdir_runs_real_command_in_container(running_alpine_container):
     cfg_with_lookup = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=WORKER_PATTERN,
         spawn_command_template=SPAWN_TEMPLATE,
         libdir_lookup_command=["echo", "/usr/lib/fake-libdir"],
@@ -221,9 +185,9 @@ def test_list_workers_returns_empty_on_docker_exec_failure():
     assert backend.list_workers(bogus_cfg) == []
 
 
-def test_lookup_libdir_returns_none_when_lookup_command_fails(running_container):
+def test_lookup_libdir_returns_none_when_lookup_command_fails(running_alpine_container):
     cfg_with_bad_lookup = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=WORKER_PATTERN,
         spawn_command_template=SPAWN_TEMPLATE,
         libdir_lookup_command=["nonexistent-binary-xyz"],
@@ -242,12 +206,12 @@ def test_kill_worker_returns_false_on_sigterm_docker_exec_failure():
     assert backend.kill_worker(bogus_cfg, 99999, dry_run=False) is False
 
 
-def test_kill_worker_escalates_to_sigkill_for_sigterm_ignoring_process(running_container):
+def test_kill_worker_escalates_to_sigkill_for_sigterm_ignoring_process(running_alpine_container):
     # a real process that traps and ignores SIGTERM, forcing kill_worker
     # to escalate to SIGKILL — proven live (manual check) that this bash
     # trap survives plain SIGTERM.
     trap_cfg = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=r'^bash -c trap "" TERM; while true; do sleep 3600; done # (?P<full_id>\S+)$',
         spawn_command_template='trap "" TERM; while true; do sleep 3600; done # {host_id}_{consumer_id}',
         spawn_workdir="/",
@@ -267,9 +231,9 @@ def test_kill_worker_escalates_to_sigkill_for_sigterm_ignoring_process(running_c
     assert remaining == []
 
 
-def test_respawn_worker_aborts_when_libdir_lookup_fails(running_container):
+def test_respawn_worker_aborts_when_libdir_lookup_fails(running_alpine_container):
     cfg_with_bad_lookup = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=WORKER_PATTERN,
         spawn_command_template='python3 -c "import time; time.sleep(9999)" --lib '
                                 '{jemalloc_libdir} --id {host_id}_{consumer_id}',
@@ -279,9 +243,9 @@ def test_respawn_worker_aborts_when_libdir_lookup_fails(running_container):
     assert ok is False
 
 
-def test_respawn_worker_uses_successful_libdir_lookup(running_container):
+def test_respawn_worker_uses_successful_libdir_lookup(running_alpine_container):
     cfg_with_lookup = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=r'^python3 -c import time; time\.sleep\(9999\) --lib '
                         r'(?P<libdir>\S+) --id (?P<full_id>\S+)$',
         spawn_command_template='python3 -c "import time; time.sleep(9999)" --lib '
@@ -294,9 +258,9 @@ def test_respawn_worker_uses_successful_libdir_lookup(running_container):
     assert len(workers) == 1
 
 
-def test_respawn_worker_returns_false_on_docker_exec_failure(running_container):
+def test_respawn_worker_returns_false_on_docker_exec_failure(running_alpine_container):
     bad_workdir_cfg = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=WORKER_PATTERN,
         spawn_command_template=SPAWN_TEMPLATE,
         spawn_workdir="/definitely/not/a/real/directory",
@@ -305,9 +269,9 @@ def test_respawn_worker_returns_false_on_docker_exec_failure(running_container):
     assert ok is False
 
 
-def test_respawn_worker_returns_false_when_process_exits_immediately(running_container):
+def test_respawn_worker_returns_false_when_process_exits_immediately(running_alpine_container):
     quick_exit_cfg = config.AutoscalerConfig(
-        container=running_container,
+        container=running_alpine_container,
         worker_pattern=WORKER_PATTERN,
         spawn_command_template="true # {host_id}_{consumer_id}",
         respawn_wait_seconds=1,

@@ -28,3 +28,6 @@ jobs:
 
       - name: Run tests with coverage
         run: pytest --cov-fail-under=90
+
+      - name: Run system-level E2E autoscaler test
+        run: pytest tests/test_e2e_autoscaler.py -v

@@ -33,6 +33,14 @@ The suite is split into:
   `docker_backend.py`'s effectful functions against it for real.
   Automatically skipped if the `docker` CLI/daemon isn't available in
   your environment.
+- **Real system-level E2E test** (`test_e2e_autoscaler.py`) — drives the
+  real `watchdog.run_cycle()` control loop, cycle over cycle, against a
+  real multi-worker fake fleet inside a real container, proving
+  recycle + self-heal + autoscale work together as the running system
+  would actually behave (not mocked, not unit-isolated). Shares the
+  container-bootstrap fixture (`running_alpine_container`) with the
+  integration tests above, defined once in `tests/conftest.py`.
+  Automatically skipped under the same condition.
 
 Coverage is enforced at 90% in CI (`pytest --cov-fail-under=90`); the
 project currently sits at 100%.
