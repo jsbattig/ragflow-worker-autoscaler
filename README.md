@@ -153,9 +153,9 @@ ragflow-worker-autoscaler --config examples/ragflow.yaml --once
 ragflow-worker-autoscaler --config examples/ragflow.yaml
 ```
 
-Every config field can also be set (or overridden) as a `--flag`; see
-`ragflow-worker-autoscaler --help`. CLI flags always win over the config
-file.
+Every config field except `libdir_lookup_command` (a list, YAML-only) can
+also be set (or overridden) as a `--flag`; see `ragflow-worker-autoscaler
+--help`. CLI flags always win over the config file.
 
 Minimal example for a generic (non-RAGFlow) worker pool:
 
@@ -170,7 +170,8 @@ ragflow-worker-autoscaler \
 
 ## Configuration reference
 
-Every field is settable via YAML (`--config`) or a matching `--flag`
+Every field is settable via YAML (`--config`); all except
+`libdir_lookup_command` are also settable via a matching `--flag`
 (kebab-case). Required fields have no default.
 
 | Field | CLI flag | Default | Meaning |
